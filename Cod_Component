@@ -1,0 +1,426 @@
+# CDE Extraction Tool Design
+
+Date: 2026-05-04
+Status: Approved design for implementation planning
+Source PRD: `PRD_CDE_Extraction_Tool_v1.md`
+
+## Decision Summary
+
+Build a discovery-led CDE extraction codebase with an optional hybrid taxonomy mode. The tool ingests Service Logic operating-company documents, normalizes them to Markdown, extracts observed fields, clusters equivalent fields, supports human exception review in a local React UI, and exports reviewed CDE artifacts.
+
+The selected architecture is a CLI-first Python extraction pipeline plus a FastAPI API and React review UI. SQLite is the durable source of truth for run, extraction, cluster, and review state. CSV/XLSX files are supported as import/export surfaces for SSA review workflows, but they are not canonical state.
+
+Current model targets:
+
+- Image pathway: `gpt-image-2`
+- Field extraction: current best GPT-5.x model, presently `gpt-5.5` pending account availability
+- Embeddings: `text-embedding-3-small`
+
+## Scope
+
+### Goals
+
+- Process structured files, text PDFs, image PDFs, and standalone images.
+- Default to discovery mode, where all observed fields become candidate CDE clusters.
+- Support hybrid mode, where discovered clusters are additionally mapped to a seeded target CDE taxonomy.
+- Provide a day-one local review UI for exception queue decisions.
+- Preserve review state in SQLite and support Excel/CSV/Markdown exports.
+- Support CSV/XLSX import of bulk review decisions through validation rules.
+
+### Non-Goals
+
+- No hosted multi-user app.
+- No production auth.
+- No real-time service.
+- No MCP server in v1.
+- No migration tooling.
+- No full split-cluster editor in the first implementation pass.
+
+## Repository Structure
+
+```text
+/
+├── PRD_CDE_Extraction_Tool_v1.md
+├── README.md
+├── config.example.yaml
+├── pyproject.toml
+├── package.json
+├── apps/
+│   ├── api/
+│   └── web/
+├── src/
+│   └── cde_extractor/
+│       ├── cli/
+│       ├── config/
+│       ├── ingest/
+│       ├── extraction/
+│       ├── consolidation/
+│       ├── persistence/
+│       ├── review/
+│       ├── export/
+│       └── evals/
+├── tests/
+├── docs/
+│   └── superpowers/specs/
+├── inputs/
+├── intermediate/
+├── outputs/
+└── logs/
+```
+
+Python owns all business logic: ingestion, extraction, clustering, review rules, persistence, exports, and evals. FastAPI is thin and exposes review/export endpoints over the SQLite-backed application services. React is a local operator interface and must not duplicate clustering, review, or export logic.
+
+The CLI remains canonical for expensive batch work:
+
+```bash
+cde ingest
+cde extract
+cde cluster
+cde serve-review
+cde export
+cde eval
+```
+
+## Data Model
+
+SQLite is the source of truth.
+
+### Core Tables
+
+```text
+runs
+- id
+- started_at
+- completed_at
+- config_hash
+- mode: discovery | hybrid
+- status
+- cost_estimate_usd
+- notes
+
+source_documents
+- id
+- run_id
+- opco_name
+- doc_type_inferred
+- original_path
+- file_hash
+- parser_pathway: structured | text_pdf | image
+- processing_status
+- error_reason
+
+raw_detections
+- id
+- run_id
+- source_document_id
+- field_name_raw
+- field_value_sample
+- context_snippet
+- confidence
+- page_number
+- extraction_model
+- prompt_hash
+
+field_clusters
+- id
+- run_id
+- canonical_name_suggested
+- mapped_cde_name
+- status: candidate | mapped | validated | rejected | needs_review
+- similarity_score
+- review_priority
+- rationale
+
+cluster_members
+- cluster_id
+- raw_detection_id
+
+review_decisions
+- id
+- cluster_id
+- decision: validate | rename | map_to_cde | reject | split | merge
+- decision_payload_json
+- reviewer
+- created_at
+- notes
+```
+
+### Review Workflow
+
+1. The batch pipeline creates run, document, detection, cluster, and membership rows.
+2. The UI loads clusters sorted by review priority.
+3. Reviewers validate, rename, map, reject, merge, flag split-needed, and add notes.
+4. Every action appends a `review_decisions` row.
+5. Current `field_clusters` state is updated for fast reads.
+6. Exports read reviewed cluster state plus decision history.
+7. CSV/XLSX imports apply bulk review decisions only through validation rules.
+
+Merge is supported directly in v1. Split is supported as a flag that marks a cluster `needs_review`; full split editing is deferred until there is evidence it is needed often enough to justify the UI complexity.
+
+## Extraction And Consolidation
+
+The pipeline is staged for testability and resumability:
+
+```text
+file router
+  -> markdown intermediate
+  -> field extraction
+  -> embedding + clustering
+  -> optional taxonomy mapping
+  -> exception queue
+  -> reviewed exports
+```
+
+### File Router
+
+The router walks `inputs/<opco>/<optional-doc-type>/...` and creates one `source_documents` row per file.
+
+- `.csv`, `.tsv`, `.xlsx`: structured pathway
+- `.pdf`: probe text first; route to text-PDF if usable text exists, otherwise image pathway
+- `.png`, `.jpg`, `.jpeg`, `.tiff`, `.heic`: image pathway
+- unsupported files: skipped and surfaced in diagnostics
+
+### Markdown Intermediate
+
+Every pathway emits Markdown plus metadata.
+
+- Structured files become Markdown tables per sheet.
+- Text PDFs become cleaned Markdown with page markers.
+- Image PDFs/images use `gpt-image-2` to produce structured Markdown field/value observations and visible section headers.
+
+The intermediate layer makes downstream extraction model-agnostic and gives humans a debuggable artifact.
+
+### Field Extraction
+
+Use `gpt-5.5` or the best available GPT-5.x model at implementation time.
+
+Prompt behavior:
+
+- Extract all fields present, not just known CDEs.
+- Return strict JSON matching the raw detection schema.
+- Include source context, sample value, confidence, and inferred data type.
+- In hybrid mode, include possible taxonomy matches as hints only.
+- Do not drop unmapped fields.
+
+### Consolidation
+
+Consolidation must not rely on field names alone.
+
+Pre-pass:
+
+- Normalize case, punctuation, whitespace, and common abbreviations.
+- Collapse exact and near-exact duplicates first.
+
+Embedding pass:
+
+- Embed each unique field signature with `text-embedding-3-small`.
+- Field signatures include raw name, nearby section header, sample value shape, doc type, and context snippet.
+- Cluster by cosine similarity with a default threshold of `0.85`.
+
+Taxonomy mapping:
+
+- Discovery mode: clusters become candidate CDEs.
+- Hybrid mode: clusters map to `target_cdes` when confidence is high; the rest remain candidate CDEs.
+
+Discovery output is never discarded because taxonomy mapping fails.
+
+## Exception Queue
+
+A cluster or document enters review when it has one or more of these conditions:
+
+- unmapped in hybrid mode
+- low extraction confidence
+- low cluster similarity
+- conflicting sample-value patterns
+- high business importance but weak evidence
+- possible PII
+- unsupported or failed source document
+- split-needed risk
+
+Review priority should rank likely high-value work first: high opco count, common doc type, low confidence, and conflicting evidence should rise above isolated one-off fields.
+
+## API Design
+
+FastAPI binds to `127.0.0.1` by default. No auth is required in v1 because the app is local-only.
+
+```text
+GET  /api/runs
+GET  /api/runs/{run_id}
+
+GET  /api/runs/{run_id}/clusters
+GET  /api/clusters/{cluster_id}
+GET  /api/clusters/{cluster_id}/detections
+GET  /api/clusters/{cluster_id}/decisions
+
+POST /api/clusters/{cluster_id}/validate
+POST /api/clusters/{cluster_id}/rename
+POST /api/clusters/{cluster_id}/map
+POST /api/clusters/{cluster_id}/reject
+POST /api/clusters/{cluster_id}/merge
+POST /api/clusters/{cluster_id}/flag-split
+
+GET  /api/runs/{run_id}/exports/excel
+GET  /api/runs/{run_id}/exports/csv
+GET  /api/runs/{run_id}/exports/markdown
+POST /api/runs/{run_id}/imports/review-decisions
+```
+
+Batch extraction is not launched from the API in v1. The API operates on existing run databases created by CLI commands.
+
+## React Review UI
+
+Primary screen: exception queue table.
+
+Columns:
+
+- suggested CDE name
+- mapped taxonomy name
+- status
+- confidence
+- opco count
+- document count
+- doc types
+- raw spellings
+- review priority
+
+Cluster detail panel:
+
+- raw detections
+- sample values
+- source opcos/docs
+- context snippets
+- suggested rationale
+- prior review decisions
+
+Reviewer actions:
+
+- validate
+- rename
+- map to taxonomy
+- reject
+- merge
+- flag split-needed
+- add notes
+
+Filters:
+
+- status
+- opco
+- doc type
+- confidence range
+- mapped/unmapped
+- possible PII
+- split-needed
+
+## Exports And Imports
+
+Exports are generated from SQLite reviewed state.
+
+### Excel Workbook
+
+Tabs:
+
+- README
+- CDE Master
+- Raw Detections
+- Exception Queue
+- Per-Opco Coverage
+- Review Decisions
+
+### CSV Exports
+
+CSV exports provide one file per key table or view. Review-decision CSVs are designed for bulk editing and re-import.
+
+### Markdown Reference
+
+Sections:
+
+- executive summary
+- validated CDE catalog
+- candidate CDEs
+- rejected and unresolved fields
+- methodology and limitations
+
+Excel and CSV are review surfaces. SQLite remains canonical. Re-imported decisions append to `review_decisions` after validation.
+
+## Error Handling And Logging
+
+Each source document ends in one of these states:
+
+```text
+processed
+skipped_unsupported
+skipped_pii
+failed_parse
+failed_vision
+failed_extraction
+failed_cost_cap
+```
+
+Document failures do not kill a run. They create reviewable diagnostics through `source_documents.error_reason`.
+
+LLM calls log:
+
+- model
+- prompt hash
+- token counts where available
+- latency
+- retry count
+- cost estimate
+- structured error type
+
+Shared logs must not include full client document content.
+
+## Testing And Evals
+
+### Unit Tests
+
+- config loading
+- routing decisions
+- detection schema validation
+- clustering helpers
+- review decision application
+- export view generation
+
+### Fixture Tests
+
+- sample CSV/XLSX
+- text PDF fixture
+- image fixture with mocked `gpt-image-2` response
+- mocked `gpt-5.5` extraction response
+
+### Integration Tests
+
+- structured pathway end to end
+- review decision update through API
+- export generation from SQLite
+- CSV review-decision import validation
+
+### Eval Workflow
+
+Hand-labeled eval data lives outside git under ignored `eval-data/`. The eval command scores extraction precision, extraction recall, and clustering quality. Real documents and generated intermediates stay ignored.
+
+## Implementation Sequence
+
+1. Project scaffold: Python package, FastAPI app, React/Vite app, test tooling.
+2. SQLite schema and repositories.
+3. Structured pathway first: CSV/XLSX to detections, clusters, and exports.
+4. Review API and React exception queue against structured-pathway output.
+5. Text-PDF pathway.
+6. Image pathway with `gpt-image-2`.
+7. GPT-5.x extraction prompts and strict schemas.
+8. Embedding clustering and hybrid taxonomy mapping.
+9. Excel/CSV/Markdown exports and import validation.
+10. Eval harness and threshold tuning.
+
+The first runnable version should load structured files, produce clusters, review exceptions in React, and export results. PDF, image, and LLM complexity should layer in behind stable storage and UI contracts.
+
+## Open Implementation Questions
+
+These do not block implementation planning, but they should be resolved before the first real client-data run:
+
+- Confirm SSA InfoSec approval for sending Service Logic documents to the OpenAI API.
+- Confirm `gpt-image-2` and `gpt-5.5` availability in the configured OpenAI project.
+- Confirm expected first-run volume so cost caps and runtime defaults are realistic.
+- Confirm whether a seed taxonomy should be included in `config.example.yaml` for hybrid mode.
+- Confirm the reviewer identity convention for `review_decisions.reviewer`.
